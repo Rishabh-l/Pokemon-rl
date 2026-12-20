@@ -14,67 +14,28 @@ Usage:
     python train_dqn.py --fresh      # Ignore v5, start completely fresh
 """
 
+import argparse
 import os
 import sys
 import time
 import random
 import glob
-from collections import deque, namedtuple
+from collections import deque
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
 import torch.nn.functional as F
 
+from model import DoubleDQN
 from pokemon_red_env import PokemonRedEnv
-
-Transition = namedtuple("Transition",
-    ["state", "action", "reward", "next_state", "done"])
+from replay_buffer import FrameReplayBuffer
 
 
-class ReplayBuffer:
-    def __init__(self, capacity=75_000):
-        self.buffer = deque(maxlen=capacity)
-
-    def push(self, state, action, reward, next_state, done):
-        self.buffer.append(Transition(state, action, reward, next_state, done))
-
-    def sample(self, batch_size):
-        transitions = random.sample(self.buffer, batch_size)
-        batch = Transition(*zip(*transitions))
-        return (np.array(batch.state), np.array(batch.action),
-                np.array(batch.reward, dtype=np.float32),
-                np.array(batch.next_state),
-                np.array(batch.done, dtype=np.float32))
-
-    def __len__(self):
-        return len(self.buffer)
-
-
-class DoubleDQN(nn.Module):
-    def __init__(self, n_actions=7, in_channels=4):
-        super(DoubleDQN, self).__init__()
-        self.conv = nn.Sequential(
-            nn.Conv2d(in_channels, 32, kernel_size=8, stride=4), nn.ReLU(),
-            nn.Conv2d(32, 64, kernel_size=4, stride=2), nn.ReLU(),
-            nn.Conv2d(64, 64, kernel_size=3, stride=1), nn.ReLU(),
-        )
-        self.value_stream = nn.Sequential(
-            nn.Linear(3136, 512), nn.ReLU(),
-            nn.Linear(512, 1),
-        )
-        self.advantage_stream = nn.Sequential(
-            nn.Linear(3136, 512), nn.ReLU(),
-            nn.Linear(512, n_actions),
-        )
-
-    def forward(self, x):
-        x = x.permute(0, 3, 1, 2).float() / 255.0
-        x = self.conv(x)
-        x = x.reshape(x.size(0), -1)
-        value = self.value_stream(x)
-        advantage = self.advantage_stream(x)
-        return value + advantage - advantage.mean(dim=1, keepdim=True)
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
 
 
 def transfer_cnn_from_v5(new_model, v5_checkpoint_path, device):
@@ -124,7 +85,7 @@ class DQNAgent:
                  batch_size=32, buffer_size=75_000, epsilon_start=0.5,
                  epsilon_end=0.05, epsilon_decay_steps=30_000,
                  target_update_freq=1500, min_replay_size=500,
-                 train_every=4, device=None):
+                 train_every=4, device=None, seed=None):
 
         if device is None:
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -151,7 +112,7 @@ class DQNAgent:
             self.optimizer, step_size=20_000, gamma=0.8
         )
 
-        self.replay_buffer = ReplayBuffer(buffer_size)
+        self.replay_buffer = FrameReplayBuffer(buffer_size, stack=in_channels, seed=seed)
         self.total_steps = 0
         self.training_steps = 0
 
@@ -170,7 +131,7 @@ class DQNAgent:
             return self.policy_net(state_t).argmax(dim=1).item()
 
     def train_step(self):
-        if len(self.replay_buffer) < self.min_replay_size:
+        if len(self.replay_buffer) < max(self.min_replay_size, self.batch_size):
             return None
         if self.total_steps % self.train_every != 0:
             return None
@@ -213,6 +174,9 @@ class DQNAgent:
             "total_steps": self.total_steps,
             "training_steps": self.training_steps,
             "episode": episode,
+            "epsilon_start": self.epsilon_start,
+            "best_reward": getattr(self, "best_reward", None),
+            "best_coords": getattr(self, "best_coords", None),
         }, path)
 
     def load(self, path):
@@ -224,10 +188,19 @@ class DQNAgent:
             self.scheduler.load_state_dict(checkpoint["scheduler"])
         self.total_steps = checkpoint["total_steps"]
         self.training_steps = checkpoint["training_steps"]
+        self.epsilon_start = checkpoint.get("epsilon_start", self.epsilon_start)
+        if checkpoint.get("best_reward") is not None:
+            self.best_reward = checkpoint["best_reward"]
+        if checkpoint.get("best_coords") is not None:
+            self.best_coords = checkpoint["best_coords"]
         return checkpoint.get("episode", 0)
 
 
 def find_latest_checkpoint(checkpoint_dir):
+    latest = os.path.join(checkpoint_dir, "dqn_latest.pt")
+    if os.path.exists(latest):
+        ep = torch.load(latest, map_location="cpu", weights_only=False).get("episode", 0)
+        return latest, ep
     files = glob.glob(os.path.join(checkpoint_dir, "dqn_ep*.pt"))
     if not files:
         return None, 0
@@ -260,17 +233,25 @@ def find_v5_checkpoint():
 
 def train(num_episodes=300, max_steps_per_episode=1024, save_every=25,
           checkpoint_dir="checkpoints_v6", screenshot_dir="screenshots_v6",
-          resume=False, fresh=False):
+          resume=False, fresh=False, rom_path="pokemon_red.gb",
+          state_path="starter_pokemon.state", buffer_size=75_000,
+          seed=None, device=None, screenshots=True):
 
     os.makedirs(checkpoint_dir, exist_ok=True)
-    os.makedirs(screenshot_dir, exist_ok=True)
+    if screenshots:
+        os.makedirs(screenshot_dir, exist_ok=True)
+    if seed is not None:
+        set_seed(seed)
 
     print("=" * 65)
     print("  Double DQN v6 - Heat Map + Momentum + CNN Transfer")
     print("=" * 65)
 
-    env = PokemonRedEnv(headless=True, max_steps=max_steps_per_episode)
-    agent = DQNAgent(in_channels=4)
+    env = PokemonRedEnv(rom_path=rom_path, state_path=state_path,
+                        headless=True, max_steps=max_steps_per_episode)
+    agent = DQNAgent(in_channels=4, buffer_size=buffer_size,
+                     device=device, seed=seed)
+    transferred = False
 
     start_episode = 1
 
@@ -292,6 +273,7 @@ def train(num_episodes=300, max_steps_per_episode=1024, save_every=25,
             success = transfer_cnn_from_v5(
                 agent.policy_net, v5_path, agent.device
             )
+            transferred = success
             if success:
                 # Also transfer to target net
                 agent.target_net.load_state_dict(agent.policy_net.state_dict())
@@ -302,12 +284,17 @@ def train(num_episodes=300, max_steps_per_episode=1024, save_every=25,
         else:
             print("No v5 checkpoint found — starting completely fresh")
 
+    if not resume and not transferred:
+        # A randomly initialised network has learned nothing, so it should
+        # explore fully. 0.5 only makes sense after a CNN transfer.
+        agent.epsilon_start = 1.0
+
     print()
     print(f"Device: {agent.device}")
     params = sum(p.numel() for p in agent.policy_net.parameters())
     print(f"Model: Dueling Double DQN | Params: {params:,}")
     print(f"Episodes: {start_episode} to {num_episodes} x {max_steps_per_episode} steps")
-    print(f"Replay buffer: {agent.replay_buffer.buffer.maxlen:,}")
+    print(f"Replay buffer: {agent.replay_buffer.capacity:,}")
     print(f"Epsilon: {agent.epsilon_start} -> {agent.epsilon_end} over {agent.epsilon_decay_steps:,} steps")
     print(f"LR: {agent.get_lr():.6f}, decay 0.8x every 20k steps")
     print(f"Rewards: heat map decay, momentum(+0.1), progress(+0.5), battle(+2), level(+5)")
@@ -315,14 +302,16 @@ def train(num_episodes=300, max_steps_per_episode=1024, save_every=25,
     print()
 
     log_file = os.path.join(checkpoint_dir, "training_log.csv")
-    if start_episode == 1:
+    if start_episode == 1 or not os.path.exists(log_file):
         with open(log_file, "w") as f:
             f.write("episode,total_steps,reward,unique_coords,max_level,badges,"
                     "epsilon,avg_loss,duration_sec,map_id,player_x,player_y,"
                     "xp,avg_revisits,furthest_north,lr\n")
 
-    best_reward = -float("inf")
-    best_coords = 0
+    # Restored from the checkpoint on --resume, so dqn_best.pt is not
+    # overwritten by the first mediocre episode after a restart.
+    best_reward = getattr(agent, "best_reward", -float("inf"))
+    best_coords = getattr(agent, "best_coords", 0)
     recent_rewards = deque(maxlen=20)
     recent_coords = deque(maxlen=20)
     start_time = time.time()
@@ -330,6 +319,7 @@ def train(num_episodes=300, max_steps_per_episode=1024, save_every=25,
     for episode in range(start_episode, num_episodes + 1):
         ep_start = time.time()
         state, info = env.reset()
+        agent.replay_buffer.start_episode(state)
         episode_reward = 0
         losses = []
 
@@ -338,7 +328,11 @@ def train(num_episodes=300, max_steps_per_episode=1024, save_every=25,
             next_state, reward, terminated, truncated, info = env.step(action)
             done = terminated or truncated
 
-            agent.replay_buffer.push(state, action, reward, next_state, done)
+            # Store the action that was actually pressed (smart-unstick may
+            # have replaced the agent's choice), and only cut bootstrapping
+            # on a true terminal state, never on the episode time limit.
+            executed = info.get("action", action)
+            agent.replay_buffer.push(executed, reward, next_state, terminated)
             agent.total_steps += 1
             episode_reward += reward
 
@@ -350,10 +344,10 @@ def train(num_episodes=300, max_steps_per_episode=1024, save_every=25,
             if done:
                 break
 
-        # Screenshot
-        screen = env.pyboy.screen.image
-        fname = f"ep{episode:04d}_r{episode_reward:.0f}_c{info['unique_coords']}_m{info['map_id']}.png"
-        screen.save(os.path.join(screenshot_dir, fname))
+        if screenshots:
+            screen = env.pyboy.screen.image
+            fname = f"ep{episode:04d}_r{episode_reward:.0f}_c{info['unique_coords']}_m{info['map_id']}.png"
+            screen.save(os.path.join(screenshot_dir, fname))
 
         ep_time = time.time() - ep_start
         avg_loss = np.mean(losses) if losses else 0
@@ -371,6 +365,7 @@ def train(num_episodes=300, max_steps_per_episode=1024, save_every=25,
         marker = ""
         if info["unique_coords"] > best_coords:
             best_coords = info["unique_coords"]
+            agent.best_coords = best_coords
             marker = " << BEST COORDS!"
         if info["max_level"] > 6:
             marker += " LVL UP!"
@@ -386,6 +381,9 @@ def train(num_episodes=300, max_steps_per_episode=1024, save_every=25,
               f"North:{info['furthest_north']} | "
               f"{ep_time:.0f}s{marker}")
 
+        # Rolling checkpoint so --resume never repeats episodes
+        agent.save(os.path.join(checkpoint_dir, "dqn_latest.pt"), episode=episode)
+
         if episode % save_every == 0:
             path = os.path.join(checkpoint_dir, f"dqn_ep{episode}.pt")
             agent.save(path, episode=episode)
@@ -393,6 +391,7 @@ def train(num_episodes=300, max_steps_per_episode=1024, save_every=25,
 
         if episode_reward > best_reward:
             best_reward = episode_reward
+            agent.best_reward = best_reward
             agent.save(os.path.join(checkpoint_dir, "dqn_best.pt"), episode=episode)
 
     agent.save(os.path.join(checkpoint_dir, "dqn_final.pt"), episode=num_episodes)
@@ -401,30 +400,56 @@ def train(num_episodes=300, max_steps_per_episode=1024, save_every=25,
     print()
     print("=" * 65)
     print(f"Done! {total_time/60:.1f} min | Best reward: {best_reward:.1f} | Best coords: {best_coords}")
-    print(f"Checkpoints: {checkpoint_dir}/ | Screenshots: {screenshot_dir}/")
+    print(f"Checkpoints: {checkpoint_dir}/" + (f" | Screenshots: {screenshot_dir}/" if screenshots else ""))
     print("=" * 65)
 
     env.close()
 
 
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description="Train a Dueling Double DQN on Pokemon Red")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--resume", action="store_true", help="resume from the latest checkpoint")
+    mode.add_argument("--fresh", action="store_true", help="ignore v5 weights, start from scratch")
+    p.add_argument("--episodes", type=int, default=300)
+    p.add_argument("--max-steps", type=int, default=1024, help="steps per episode")
+    p.add_argument("--save-every", type=int, default=25)
+    p.add_argument("--buffer-size", type=int, default=75_000)
+    p.add_argument("--rom", default="pokemon_red.gb")
+    p.add_argument("--state", default="starter_pokemon.state")
+    p.add_argument("--checkpoint-dir", default="checkpoints_v6")
+    p.add_argument("--screenshot-dir", default="screenshots_v6")
+    p.add_argument("--no-screenshots", action="store_true")
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--device", default=None, help="cpu, cuda, mps (default: auto)")
+    return p.parse_args(argv)
+
+
 if __name__ == "__main__":
+    args = parse_args()
+
     print()
     print("  Pokemon Red - Dueling Double DQN v6")
     print("  CNN Transfer + Heat Map + Momentum")
     print()
 
-    if not os.path.exists("pokemon_red.gb"):
-        print("ERROR: pokemon_red.gb not found!"); sys.exit(1)
-    if not os.path.exists("starter_pokemon.state"):
-        print("ERROR: starter_pokemon.state not found!"); sys.exit(1)
-
-    resume = "--resume" in sys.argv
-    fresh = "--fresh" in sys.argv
+    if not os.path.exists(args.rom):
+        print(f"ERROR: {args.rom} not found!"); sys.exit(1)
+    if not os.path.exists(args.state):
+        print(f"ERROR: {args.state} not found! Run create_save_state.py first."); sys.exit(1)
 
     train(
-        num_episodes=300,
-        max_steps_per_episode=1024,
-        save_every=25,
-        resume=resume,
-        fresh=fresh,
+        num_episodes=args.episodes,
+        max_steps_per_episode=args.max_steps,
+        save_every=args.save_every,
+        checkpoint_dir=args.checkpoint_dir,
+        screenshot_dir=args.screenshot_dir,
+        resume=args.resume,
+        fresh=args.fresh,
+        rom_path=args.rom,
+        state_path=args.state,
+        buffer_size=args.buffer_size,
+        seed=args.seed,
+        device=args.device,
+        screenshots=not args.no_screenshots,
     )

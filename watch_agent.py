@@ -3,47 +3,22 @@ Watch Trained Agent Play Pokemon Red
 =====================================
 Usage:
     python watch_agent.py
+    python watch_agent.py --checkpoint checkpoints_v6/dqn_ep150.pt --steps 5000 --speed 0
 """
 
+import argparse
 import os
 import sys
 import torch
-import numpy as np
-from collections import deque
 from pokemon_red_env import PokemonRedEnv
-import torch.nn as nn
-
-
-class DoubleDQN(nn.Module):
-    def __init__(self, n_actions=7, in_channels=4):
-        super(DoubleDQN, self).__init__()
-        self.conv = nn.Sequential(
-            nn.Conv2d(in_channels, 32, kernel_size=8, stride=4), nn.ReLU(),
-            nn.Conv2d(32, 64, kernel_size=4, stride=2), nn.ReLU(),
-            nn.Conv2d(64, 64, kernel_size=3, stride=1), nn.ReLU(),
-        )
-        self.value_stream = nn.Sequential(
-            nn.Linear(3136, 512), nn.ReLU(),
-            nn.Linear(512, 1),
-        )
-        self.advantage_stream = nn.Sequential(
-            nn.Linear(3136, 512), nn.ReLU(),
-            nn.Linear(512, n_actions),
-        )
-
-    def forward(self, x):
-        x = x.permute(0, 3, 1, 2).float() / 255.0
-        x = self.conv(x)
-        x = x.reshape(x.size(0), -1)
-        value = self.value_stream(x)
-        advantage = self.advantage_stream(x)
-        return value + advantage - advantage.mean(dim=1, keepdim=True)
+from model import DoubleDQN
 
 
 ACTION_NAMES = ["Up", "Down", "Left", "Right", "A", "B", "Start"]
 
 
-def watch(checkpoint_path=None, num_steps=3000, speed=1):
+def watch(checkpoint_path=None, num_steps=3000, speed=1, epsilon=0.0,
+          rom_path="pokemon_red.gb", state_path="starter_pokemon.state"):
     if checkpoint_path is None:
         search_paths = [
             "checkpoints_v6/dqn_best.pt",
@@ -77,7 +52,8 @@ def watch(checkpoint_path=None, num_steps=3000, speed=1):
     print(f"Model loaded! (trained for {checkpoint['total_steps']:,} steps)")
     print()
 
-    env = PokemonRedEnv(headless=False, max_steps=num_steps)
+    env = PokemonRedEnv(rom_path=rom_path, state_path=state_path,
+                        headless=False, max_steps=num_steps)
     env.pyboy.set_emulation_speed(speed)
 
     os.makedirs("watch", exist_ok=True)
@@ -97,8 +73,12 @@ def watch(checkpoint_path=None, num_steps=3000, speed=1):
             state_t = torch.tensor(state, dtype=torch.uint8).unsqueeze(0).to(device)
             q_values = model(state_t)
             action = q_values.argmax(dim=1).item()
+        # A little randomness stops a greedy agent from looping forever
+        if epsilon > 0 and torch.rand(1).item() < epsilon:
+            action = env.action_space.sample()
 
         next_state, reward, terminated, truncated, info = env.step(action)
+        action = info.get("action", action)  # what was really pressed
         total_reward += reward
 
         if info["xp"] > last_xp:
@@ -145,8 +125,13 @@ def watch(checkpoint_path=None, num_steps=3000, speed=1):
 
 
 if __name__ == "__main__":
-    watch(
-        checkpoint_path=None,
-        num_steps=3000,
-        speed=2,  # 2x speed. Change to 1 for normal, 0 for max
-    )
+    p = argparse.ArgumentParser(description="Watch a trained agent play")
+    p.add_argument("--checkpoint", default=None, help="default: newest best/final checkpoint found")
+    p.add_argument("--steps", type=int, default=3000)
+    p.add_argument("--speed", type=int, default=2, help="1 = normal, 2 = 2x, 0 = unlimited")
+    p.add_argument("--epsilon", type=float, default=0.0, help="random-action rate, e.g. 0.05")
+    p.add_argument("--rom", default="pokemon_red.gb")
+    p.add_argument("--state", default="starter_pokemon.state")
+    args = p.parse_args()
+    watch(checkpoint_path=args.checkpoint, num_steps=args.steps, speed=args.speed,
+          epsilon=args.epsilon, rom_path=args.rom, state_path=args.state)

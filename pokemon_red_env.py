@@ -5,7 +5,7 @@ Anti-backtracking without penalties.
 
 Key ideas:
 1. Heat map: each tile has a "visit count". Reward for a tile decays
-   with visits: reward = 1.0 / (1 + visit_count). First visit = 1.0,
+   with visits: reward = 1.0 / visit_count. First visit = 1.0,
    second visit = 0.5, third = 0.33, etc. Never negative.
 2. Momentum bonus: +0.1 for moving in the same direction as last step.
    Encourages straight-line walking instead of zigzagging.
@@ -113,6 +113,7 @@ class PokemonRedEnv(gym.Env):
 
         # Momentum tracking
         self.last_action = -1
+        self.last_executed_action = -1
 
         # Progress tracking (furthest north on Route 1)
         self.min_y_on_route1 = 999
@@ -164,9 +165,10 @@ class PokemonRedEnv(gym.Env):
         """
         Reward system:
         - Tile discovery with decay: 1.0 / (1 + visit_count)
-        - Level up: +5.0
-        - Badge: +50.0 (clipped to 5.0)
-        - Battle win: +2.0
+        - New-tile milestone: +2.0 every 10 unique tiles
+        - Level up: +5.0 per level
+        - Badge: +5.0
+        - XP gained (battle win): +2.0
         - Momentum: +0.1 for same direction as last step
         - Progress: +0.5 for new furthest-north on Route 1
         - Different map bonus: +0.02/step
@@ -279,6 +281,10 @@ class PokemonRedEnv(gym.Env):
             "total_visits": sum(self.visit_counts.values()),
             "avg_revisits": sum(self.visit_counts.values()) / max(len(self.visit_counts), 1),
             "furthest_north": self.min_y_on_route1 if self.min_y_on_route1 < 999 else -1,
+            # Action that was really pressed this step. Differs from the
+            # agent's choice when smart-unstick overrides it; the trainer
+            # must store THIS one in replay or Q-values get the wrong credit.
+            "action": self.last_executed_action,
         }
 
     def reset(self, seed=None, options=None):
@@ -298,6 +304,7 @@ class PokemonRedEnv(gym.Env):
         self.last_xp = self._get_total_xp()
         self.start_pos = self._get_position()
         self.last_action = -1
+        self.last_executed_action = -1
         self.min_y_on_route1 = 999
         self.max_unique_tiles = 0
 
@@ -310,7 +317,8 @@ class PokemonRedEnv(gym.Env):
         return obs, info
 
     def step(self, action):
-        action = self._smart_unstick(action)
+        action = self._smart_unstick(int(action))
+        self.last_executed_action = action
 
         self.pyboy.send_input(ACTIONS[action])
         for i in range(self.frames_per_step):
@@ -335,7 +343,8 @@ class PokemonRedEnv(gym.Env):
 
     def render(self):
         if self.render_mode == "rgb_array":
-            return np.array(self.pyboy.screen.image)
+            return np.array(self.pyboy.screen.image.convert("RGB"))
+        return None
 
     def close(self):
         self.pyboy.stop()

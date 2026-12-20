@@ -1,107 +1,91 @@
 """
 Save State Creator for Pokemon Red RL
 =====================================
-This script helps you create a save state right after getting your starter Pokemon.
-You'll play manually using keyboard controls, and when you're ready, press 'S' to save.
+Play the intro by hand until you have your starter Pokemon, then CLOSE
+THE GAME WINDOW. The state at that moment is written to
+starter_pokemon.state and becomes the starting point for every training
+episode.
 
-Controls:
-  Arrow Keys = D-pad
-  Z = A button
-  X = B button  
-  Enter = Start
-  Backspace = Select
-  S = Save state and quit
+PyBoy's default keyboard controls:
+  Arrow keys = D-pad
+  A          = A button
+  S          = B button
+  Enter      = Start
+  Backspace  = Select
+  (Avoid Z and X: in PyBoy they are quick-save / quick-load and X can
+   throw you back to an older state.)
 
-Goal: Play through the intro until you:
+Goal:
 1. Name your character
-2. Walk downstairs
-3. Try to leave Pallet Town
-4. Get called back by Prof. Oak
-5. Choose your starter Pokemon (Charmander/Squirtle/Bulbasaur)
-6. After receiving your Pokemon, PRESS 'S' to save!
+2. Walk downstairs and try to leave Pallet Town
+3. Get called back by Prof. Oak
+4. Choose your starter (Charmander / Squirtle / Bulbasaur)
+5. Once the Pokemon is in your party, close the window
 
-This save state will be the starting point for RL training.
+Usage:
+    python create_save_state.py
+    python create_save_state.py --rom pokemon_red.gb --out starter_pokemon.state
 """
 
-from pyboy import PyBoy
+import argparse
 import sys
 
+from pyboy import PyBoy
+
+ADDR_MAP_ID = 0xD35E
+ADDR_PLAYER_X = 0xD362
+ADDR_PLAYER_Y = 0xD361
+ADDR_PARTY_SIZE = 0xD163
+ADDR_FIRST_LEVEL = 0xD18C
+
+
 def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[1])
+    p.add_argument("--rom", default="pokemon_red.gb")
+    p.add_argument("--out", default="starter_pokemon.state")
+    p.add_argument("--force", action="store_true",
+                   help="save even if you have no Pokemon yet")
+    args = p.parse_args()
+
     print("=" * 60)
     print("Pokemon Red - Save State Creator")
     print("=" * 60)
+    print("Controls: arrows = D-pad, A = A, S = B, Enter = Start, Backspace = Select")
+    print("Play until you have your starter, then CLOSE THE WINDOW to save.")
     print()
-    print("Play through the intro until you have your starter Pokemon.")
-    print("Then press 'S' to save the state.")
-    print()
-    print("Controls:")
-    print("  Arrow Keys = D-pad")
-    print("  Z = A button")
-    print("  X = B button")
-    print("  Enter = Start")
-    print("  Backspace = Select")
-    print("  S = Save state and quit")
-    print()
-    print("Starting game...")
-    
-    # Open with visible window so you can play
-    pyboy = PyBoy("pokemon_red.gb")
-    pyboy.set_emulation_speed(1)  # Normal speed
-    
-    # Main loop - PyBoy handles keyboard input automatically
-    running = True
+
+    pyboy = PyBoy(args.rom)
+    pyboy.set_emulation_speed(1)
+
     frame = 0
-    while running:
-        # Tick returns False when window is closed
-        if not pyboy.tick():
-            running = False
-            break
-        
+    told_ready = False
+    while pyboy.tick():  # returns False when the window is closed
         frame += 1
-        
-        # Check for save key every frame
-        # PyBoy handles this through its window events
-        # We'll check memory to show progress
-        if frame % 600 == 0:  # Every ~10 seconds
-            map_id = pyboy.memory[0xD35E]
-            player_x = pyboy.memory[0xD362]
-            player_y = pyboy.memory[0xD361]
-            party_size = pyboy.memory[0xD163]
-            
-            if party_size > 0:
-                pokemon_level = pyboy.memory[0xD18C]
-                print(f"  Map: {map_id}, Pos: ({player_x},{player_y}), "
-                      f"Party: {party_size} Pokemon, Level: {pokemon_level}")
-                print("  >> You have a Pokemon! Press 'S' to save state when ready.")
+        if frame % 600 == 0:  # roughly every 10 seconds
+            mem = pyboy.memory
+            party = mem[ADDR_PARTY_SIZE]
+            where = f"Map {mem[ADDR_MAP_ID]}, pos ({mem[ADDR_PLAYER_X]},{mem[ADDR_PLAYER_Y]})"
+            if party > 0:
+                if not told_ready:
+                    print(f"  {where} | Starter at level {mem[ADDR_FIRST_LEVEL]}. "
+                          "Close the window whenever you're ready.")
+                    told_ready = True
             else:
-                print(f"  Map: {map_id}, Pos: ({player_x},{player_y}), "
-                      f"No Pokemon yet - keep playing!")
-    
-    # When window is closed or 'S' is pressed, save state
-    print()
-    print("Saving state...")
-    
-    # Check if player has a Pokemon
-    party_size = pyboy.memory[0xD163]
-    if party_size > 0:
-        # Save the state
-        state_file = open("starter_pokemon.state", "wb")
-        pyboy.save_state(state_file)
-        state_file.close()
-        print(f"Save state created: starter_pokemon.state")
-        print(f"Party size: {party_size}")
-        print(f"Pokemon level: {pyboy.memory[0xD18C]}")
-        print("You're ready for RL training!")
-    else:
-        print("WARNING: You don't have a Pokemon yet!")
-        print("The save state will still be created, but you should")
-        print("run this again and play further before saving.")
-        state_file = open("starter_pokemon.state", "wb")
-        pyboy.save_state(state_file)
-        state_file.close()
-        print(f"Save state created anyway: starter_pokemon.state")
-    
-    pyboy.stop()
+                print(f"  {where} | No Pokemon yet, keep playing")
+
+    party = pyboy.memory[ADDR_PARTY_SIZE]
+    if party == 0 and not args.force:
+        print("\nNo Pokemon in your party, so nothing was saved "
+              "(training needs a starter). Run again, or pass --force.")
+        pyboy.stop(save=False)
+        sys.exit(1)
+
+    with open(args.out, "wb") as f:
+        pyboy.save_state(f)
+    print(f"\nSaved {args.out} (party size {party}, "
+          f"level {pyboy.memory[ADDR_FIRST_LEVEL]}). Ready for training!")
+    pyboy.stop(save=False)
+
 
 if __name__ == "__main__":
     main()

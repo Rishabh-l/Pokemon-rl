@@ -16,10 +16,8 @@ try:
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
 except ImportError:
-    os.system("pip install matplotlib")
-    import matplotlib
-    matplotlib.use('Agg')
-    import matplotlib.pyplot as plt
+    print("ERROR: matplotlib is not installed. Run: pip install -r requirements.txt")
+    sys.exit(1)
 
 import csv
 from collections import defaultdict
